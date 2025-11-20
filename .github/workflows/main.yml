@@ -1,0 +1,88 @@
+name: Make NAM Plugin
+on: [workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v3
+        with:
+          repository: sdatkinson/NeuralAmpModelerPlugin
+          submodules: recursive
+
+      - name: Install Tools
+        run: brew install cmake
+
+      - name: Inject Tone3000 Search
+        run: |
+          # 1. Create Client
+          cat << 'EOF' > NeuralAmpModeler/ToneHuntClient.h
+          #pragma once
+          #include <string>
+          #include <vector>
+          #include <array>
+          #include <memory>
+          #include <cstdio>
+          #include <filesystem>
+          struct NamModel { std::string name; std::string downloadUrl; };
+          class ToneHuntClient {
+          public:
+              std::string exec(const char* cmd) {
+                  std::array<char, 128> b; std::string r;
+                  std::unique_ptr<FILE, decltype(&pclose)> p(popen(cmd, "r"), pclose);
+                  if(!p)return ""; while(fgets(b.data(),b.size(),p.get())) r+=b.data(); return r;
+              }
+              std::vector<NamModel> search(std::string q) {
+                  std::vector<NamModel> res; std::string sq="";
+                  for(char c:q){if(isalnum(c)||c==' ')sq+=c;}
+                  std::string j=exec(("curl -s \"https://tonehunt.org/api/v1/models?text="+sq+"&limit=10\"").c_str());
+                  size_t p=0; while((p=j.find("\"title\":\"",p))!=std::string::npos){
+                      NamModel m; p+=9; m.name=j.substr(p,j.find("\"",p)-p);
+                      size_t u=j.find("\"modelUrl\":\"",p);
+                      if(u!=std::string::npos){u+=12; m.downloadUrl=j.substr(u,j.find("\"",u)-u); res.push_back(m);}
+                  } return res;
+              }
+              std::string download(std::string u, std::string n) {
+                  std::string d=std::string(getenv("HOME"))+"/Downloads/NAM_Temp/"+n+".nam";
+                  system(("mkdir -p \""+std::string(getenv("HOME"))+"/Downloads/NAM_Temp\"").c_str());
+                  system(("curl -L -o \""+d+"\" \""+u+"\"").c_str()); return d;
+              }
+              std::string getUserInput() { return exec("osascript -e 'text returned of (display dialog \"Search Tone3000:\" default answer \"\")'"); }
+              int getUserSelection(const std::vector<NamModel>& m) {
+                  if(m.empty()){system("osascript -e 'display alert \"No results.\"'"); return -1;}
+                  std::string l="{"; for(auto& x:m){std::string n=x.name; size_t p=0;while((p=n.find("\"",p))!=std::string::npos){n.replace(p,1,"\\\"");p+=2;} l+="\""+n+"\",";}
+                  if(l.size()>1)l.pop_back(); l+="}";
+                  std::string c=exec(("osascript -e 'choose from list "+l+"'").c_str());
+                  if(c.empty()||c.find("false")!=std::string::npos)return -1;
+                  if(c.back()=='\n')c.pop_back();
+                  for(int i=0;i<m.size();++i)if(m[i].name==c)return i; return 0;
+              }
+          };
+          EOF
+          
+          # 2. Patch Logic
+          CPP="NeuralAmpModeler/NeuralAmpModeler.cpp"
+          sed -i '' '1s/^/#include "ToneHuntClient.h"\n/' "$CPP"
+          cat << 'EOF' >> "$CPP"
+          void NeuralAmpModeler::PerformToneHuntSearch(){
+              ToneHuntClient c; std::string q=c.getUserInput(); if(q.empty()||q=="\n")return;
+              if(q.back()=='\n')q.pop_back(); auto r=c.search(q); int i=c.getUserSelection(r);
+              if(i>=0){ this->mNAM->Load(std::filesystem::path(c.download(r[i].downloadUrl,r[i].name))); if(GetUI())GetUI()->SetAllControlsDirty(); }
+          }
+          EOF
+          sed -i '' '/public:/a\
+          void PerformToneHuntSearch();' "NeuralAmpModeler/NeuralAmpModeler.h"
+          
+          # 3. Inject Button (Robust Search)
+          sed -i '' "s|pGraphics->LoadBitmap(NAM_BACKGROUND_FN);|pGraphics->LoadBitmap(NAM_BACKGROUND_FN); pGraphics->AttachControl(new ITextControl(IRECT(10,10,150,40),\"SEARCH TONE3000\",[&](IControl*){PerformToneHuntSearch();},IText(16,IColor(255,200,200,200))));|" "$CPP"
+
+      - name: Build
+        run: |
+          mkdir build && cd build
+          cmake -G Xcode .. && cmake --build . --config Release
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: NAM_Plugin_Tone3000
+          path: build/**/Release/NeuralAmpModeler.component
